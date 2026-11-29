@@ -213,6 +213,29 @@ internal static class MeetingFlag
     private static float _hostMeetingAt;
 
     /// <summary>
+    ///     房主那边的这场会议已经过了投票: 在展示结果, 或已经进入放逐动画 / 选出生点。
+    ///     旧版房主(不带会议阶段)或超过 3 秒没收到广播 → false(不知道)。
+    /// </summary>
+    internal static bool HostPastVoting
+    {
+        get
+        {
+            if (!_hasHostMeeting || !_active)
+            {
+                return false;
+            }
+
+            if (UnityEngine.Time.unscaledTime - _hostMeetingAt > 3f)
+            {
+                return false;
+            }
+
+            // MeetingHud.state: 4 = 结果展示, 5 = 散会中; -1 = 房主已经没有会议界面(放逐动画)。
+            return _hostMeetingState < 0 || _hostMeetingState >= 4;
+        }
+    }
+
+    /// <summary>
     ///     取房主最近一次广播的会议阶段与倒计时, 按广播后经过的时间推算到"现在"。
     ///     超过 3 秒没收到新的广播就当作不知道。
     /// </summary>

@@ -27,6 +27,7 @@
 "prompt.disconnected" : "[Reconnect] You can still get back into this round: reconnect to the same server and enter room code %CODE% to return with your role and progress. Note: only servers running the Fmpostor server support reconnecting; on any other server, ignore this message."
 "prompt.resumed" : "Back in the round"
 "prompt.meetingRefused" : "[Reconnect] A meeting is in progress, so this reconnect was cancelled. After the meeting ends, reconnect to the same server and enter room code %CODE%. Your slot is still reserved and this attempt does not count against the reconnect limit."
+"prompt.lateMeeting" : "[Reconnect] You rejoined too late in the meeting. To keep the room's meeting from getting stuck, the server asked you to step out for now. Your slot is still reserved: reconnect to the same server shortly and enter room code %CODE% to finish reconnecting. This attempt does not count against the reconnect limit."
 "prompt.reconnectFailed" : "[Reconnect] This reconnect did not succeed (a meeting may be in progress, or a network problem occurred). Your slot is still reserved: reconnect to the same server later and enter room code %CODE% to try again. Failed attempts do not count against the limit. Note: only servers running the Fmpostor server support reconnecting."
 "prompt.limitReached" : "Reconnect limit reached for this round. Please wait until it ends."
 "prompt.slotLost" : "The server could not find your reserved slot (a reconnect attempt during a meeting may have used it up), so your role cannot be restored this round."

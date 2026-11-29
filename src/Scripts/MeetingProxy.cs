@@ -47,10 +47,62 @@ internal static class MeetingProxy
         /// <summary>房主最近一次回播的旧座位生死(所有客户端都用)。</summary>
         public bool HostAlive;
         public float HostAliveAt = -1000f;
+
+        /// <summary>房主最近一次回播: 旧座位这场会议已经投过票(帧的第 6 位; 旧版房主不带)。</summary>
+        public bool HostVoted;
+
+        /// <summary>这场会议里本机已经为旧座位显示过"已投票"聊天提示。</summary>
+        public bool NoteShown;
     }
 
     /// <summary>旧PlayerId → 代坐信息(所有人都记)。</summary>
     private static readonly Dictionary<int, Entry> _byOld = new();
+
+    /// <summary>
+    ///     本局里已经以新身份回来的人的旧编号(来自全场重连横幅, 人人都收到)。
+    /// </summary>
+    /// <remarks>
+    ///     旧身份在其他客户端的 GameData 里会被移除, 会议里自然没有它的名牌;
+    ///     但房主本机会留着它(标为已断线), 原版会议照样给它建一个打叉的名牌 ——
+    ///     于是房主的会议里同一个人出现两次(旧身份打叉 + 新身体)。这些旧身份在会议里一律收起,
+    ///     这场会议里正由新身体代坐的旧座位除外。
+    /// </remarks>
+    private static readonly HashSet<int> _rejoinedOld = new();
+
+    /// <summary>收到重连横幅时调用: 记下旧编号。</summary>
+    internal static void NoteRejoined(int oldId)
+    {
+        if (oldId >= 0 && oldId <= 254 && _rejoinedOld.Add(oldId))
+        {
+            NebulaResumeEntry.Log("会议名牌: 记下已重连玩家的旧身份 playerId=" + oldId + "(之后的会议里不再显示它的名牌)。");
+        }
+    }
+
+    /// <summary>这个编号是"已经以新身份回来的旧身份", 且这场会议没有在代坐它。</summary>
+    private static bool IsRetiredOldIdentity(int id)
+    {
+        if (!_rejoinedOld.Contains(id))
+        {
+            return false;
+        }
+
+        if (_byOld.TryGetValue(id, out var e) && UnityEngine.Time.unscaledTime - e.SeenAt <= StaleSeconds)
+        {
+            return false;   // 这场会议正由新身体代坐, 旧座位要留着
+        }
+
+        // 不再看 GameData 里的"已断线"标记: 房主本机留着的旧身份不一定带这个标记
+        //   (实测新房主那里旧房主的旧身份就没有), 而重连横幅已经说明这个人以新身份回来了。
+        //   旧编号不会再分给别人, 所以只要不在代坐, 它就是失效的旧身份。
+        if (_retiredLogged.Add(id))
+        {
+            NebulaResumeEntry.Log("会议名牌: 收起已重连玩家的旧身份 playerId=" + id + " 的名牌。");
+        }
+
+        return true;
+    }
+
+    private static readonly HashSet<int> _retiredLogged = new();
 
     private static float _nextSendAt;
     private static float _nextHostAt;
@@ -92,12 +144,23 @@ internal static class MeetingProxy
         _plateRefresh.Clear();
         _spectatorIds.Clear();
         _areasMeetingId = 0;
+        _flagLogged = false;
+        _anyHostVoted = false;
+        _flagRelit = 0;
+        _flagDiagLogged.Clear();
+        foreach (var e in _byOld.Values)
+        {
+            e.HostVoted = false; // 每场会议重新由房主回播
+            e.NoteShown = false;
+        }
     }
 
     internal static void Reset()
     {
         ClearMeetingLocal();
         _byOld.Clear();
+        _rejoinedOld.Clear();
+        _retiredLogged.Clear();
         _toggled.Clear();
         _toggleDepth = 0;
         _hasHostAlive = false;
@@ -138,6 +201,18 @@ internal static class MeetingProxy
         {
             e.HostAlive = frame[4] != 0;
             e.HostAliveAt = UnityEngine.Time.unscaledTime;
+            if (frame.Length >= 6)
+            {
+                e.HostVoted = frame[5] != 0;
+                _anyHostVoted |= e.HostVoted;
+
+                // 房主说旧座位已经投票: 本机自己弹"已投票"聊天提示(每场会议一次)。
+                if (e.HostVoted && !e.NoteShown && MeetingHud.Instance != null)
+                {
+                    e.NoteShown = true;
+                    ShowVotedNoteLocal(MeetingHud.Instance, e, "房主回播");
+                }
+            }
 
             if (MeetingSeat.Active && MeetingSeat.OldPlayerId == oldId)
             {
@@ -233,6 +308,254 @@ internal static class MeetingProxy
         }
 
         try { EnsureSpectatorTags(meeting); } catch { }
+
+        if (now >= _nextFlagAt)
+        {
+            _nextFlagAt = now + 0.25f;
+            try { EnsureVoteFlags(meeting); } catch { }
+        }
+
+        // 非房主: 房主回播"旧座位已投票"时每帧保持点亮(原版会议同步会把它关回去, 只隔 0.25 秒会闪)。
+        if (client != null && !client.AmHost && _anyHostVoted)
+        {
+            try { KeepHostVotedFlags(meeting); } catch { }
+        }
+    }
+
+    private static bool _anyHostVoted;
+
+    /// <summary>本场会议"已投票"标记被别的代码关掉、由本插件重新点亮的次数(诊断用)。</summary>
+    private static int _flagRelit;
+    private static readonly HashSet<int> _flagDiagLogged = new();
+
+    /// <summary>
+    ///     非房主: 房主回播旧座位已投票 → 把本机这个投票格也置为"已投票"(目标记为未知 254,
+    ///     只用于显示; 计票只在房主那里, 结果由 NoS 的结果同步给出), 并保持标记点亮。
+    ///     在 MeetingHud.Update 之后调用, 保证本帧里不会再被 NoS 的每帧更新关回去。
+    /// </summary>
+    private static void KeepHostVotedFlags(MeetingHud meeting)
+    {
+        var state = meeting.state;
+        if (state != MeetingHud.MeetingStates.NotVoted && state != MeetingHud.MeetingStates.Voted)
+        {
+            return;
+        }
+
+        foreach (var area in meeting.playerStates)
+        {
+            if (area == null || area.Flag == null || area.resultsShowing)
+            {
+                continue;
+            }
+
+            var id = (int)area.PlayerId.Value;
+            if (!_byOld.TryGetValue(id, out var e) || !e.HostVoted)
+            {
+                continue;
+            }
+
+            if (!area.DidVote)
+            {
+                try
+                {
+                    area.VotedForId = 254;
+                    area.DidVote = true;
+                }
+                catch { }
+            }
+
+            if (!area.Flag.gameObject.activeSelf && ShowVoteStateAll(meeting))
+            {
+                area.Flag.gameObject.SetActive(true);
+            }
+
+            if (!area.Flag.enabled)
+            {
+                area.Flag.enabled = true;
+                _flagRelit++;
+            }
+
+            if (_flagDiagLogged.Add(id))
+            {
+                LogFlagDiag(meeting, area, "首次点亮");
+            }
+            else if (_flagRelit == 30 || _flagRelit == 300)
+            {
+                LogFlagDiag(meeting, area, "已被关掉后重新点亮 " + _flagRelit + " 次");
+            }
+        }
+    }
+
+    private static void LogFlagDiag(MeetingHud meeting, PlayerVoteArea area, string what)
+    {
+        try
+        {
+            var id = (int)area.PlayerId.Value;
+            var same = 0;
+            foreach (var a in meeting.playerStates)
+            {
+                if (a != null && a.PlayerId.Value == id)
+                {
+                    same++;
+                }
+            }
+
+            var flag = area.Flag;
+            var c = flag.color;
+            NebulaResumeEntry.Log("会议投票标记(非房主): 旧座位 " + id + " " + what
+                + " | 同编号投票格 " + same + " 个, 投票格显示=" + area.gameObject.activeInHierarchy
+                + ", 标记物体显示=" + flag.gameObject.activeInHierarchy + ", 标记启用=" + flag.enabled
+                + ", 有图=" + (flag.sprite != null) + ", 透明度=" + c.a.ToString("0.00")
+                + ", 已投票=" + area.DidVote + ", 死亡=" + area.AmDead + ", 结果显示中=" + area.resultsShowing
+                + ", 会议状态=" + meeting.state + "。");
+        }
+        catch (System.Exception ex)
+        {
+            NebulaResumeEntry.Log("会议投票标记(非房主): 诊断失败: " + ex.Message);
+        }
+    }
+
+    private static void MeetingUpdatePostfix(MeetingHud __instance)
+    {
+        try
+        {
+            var client = AmongUsClient.Instance;
+            if (client != null && !client.AmHost && _anyHostVoted && __instance != null)
+            {
+                KeepHostVotedFlags(__instance);
+            }
+        }
+        catch { }
+    }
+
+    // ── 已投票标记 ──
+    //   NoS 只在会议开始那一刻按"显示投票状态"选项(或是不是本机的投票格)打开每个投票格的已投票标记。
+    //   会议中才补上或改号的旧座位投票格错过了这一步, 标记一直关着: 票照收、结束投票也等它,
+    //   但谁都看不到它投没投。这里按同一规则补开; 代坐者自己那里, 旧座位就是本机的投票格。
+    //   只补开, 不关闭; 旧座位投过票而标记没亮时一并点亮。
+
+    private static FieldInfo? _showVoteStateField;
+    private static bool _showVoteStateLooked;
+    private static float _nextFlagAt;
+    private static bool _flagLogged;
+
+    private static bool ShowVoteStateAll(MeetingHud meeting)
+    {
+        try
+        {
+            if (!_showVoteStateLooked)
+            {
+                _showVoteStateLooked = true;
+                _showVoteStateField = ResumeTransition.Find("Nebula.Configuration.GeneralConfigurations")
+                    ?.GetField("ShowVoteStateOption", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            }
+
+            if (_showVoteStateField?.GetValue(null) is Virial.Configuration.BoolConfiguration cfg)
+            {
+                return cfg;
+            }
+        }
+        catch { }
+
+        // 读不到选项: 看别人的投票格有没有被 NoS 打开过标记。
+        try
+        {
+            var lp = PlayerControl.LocalPlayer;
+            var states = meeting.playerStates;
+            for (var i = 0; i < states.Length; i++)
+            {
+                var area = states[i];
+                if (area == null || area.Flag == null || (lp != null && area.PlayerId.Value == lp.PlayerId))
+                {
+                    continue;
+                }
+
+                if (area.Flag.gameObject.activeSelf)
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    private static void EnsureVoteFlags(MeetingHud meeting)
+    {
+        var state = meeting.state;
+        if (state != MeetingHud.MeetingStates.Discussion
+            && state != MeetingHud.MeetingStates.NotVoted
+            && state != MeetingHud.MeetingStates.Voted)
+        {
+            return;
+        }
+
+        var states = meeting.playerStates;
+        if (states == null)
+        {
+            return;
+        }
+
+        var seats = new HashSet<int>(_byOld.Keys);
+        foreach (var k in _seatAreas.Keys)
+        {
+            seats.Add(k);
+        }
+
+        if (MeetingSeat.Active)
+        {
+            seats.Add(MeetingSeat.OldPlayerId);
+        }
+
+        var lp = PlayerControl.LocalPlayer;
+        var showAll = ShowVoteStateAll(meeting);
+        var opened = 0;
+        var lit = 0;
+
+        for (var i = 0; i < states.Length; i++)
+        {
+            var area = states[i];
+            if (area == null || area.Flag == null)
+            {
+                continue;
+            }
+
+            var id = (int)area.PlayerId.Value;
+            var mine = (lp != null && id == lp.PlayerId) || (MeetingSeat.Active && id == MeetingSeat.OldPlayerId);
+            if (!showAll && !mine)
+            {
+                continue;
+            }
+
+            var go = area.Flag.gameObject;
+            if (!go.activeSelf)
+            {
+                go.SetActive(true);
+                opened++;
+            }
+
+            var hostVoted = _byOld.TryGetValue(id, out var seatEntry) && seatEntry.HostVoted;
+            if (seats.Contains(id) && (area.DidVote || hostVoted) && !area.resultsShowing && !area.Flag.enabled)
+            {
+                area.Flag.enabled = true;
+                lit++;
+            }
+        }
+
+        var any = false;
+        foreach (var e in _byOld.Values)
+        {
+            any |= e.HostVoted;
+        }
+
+        _anyHostVoted = any;
+
+        if ((opened > 0 || lit > 0) && !_flagLogged)
+        {
+            _flagLogged = true;
+            NebulaResumeEntry.Log("会议投票标记: 补开 " + opened + " 个投票格的已投票标记, 点亮 " + lit + " 个已投票的旧座位(显示全部=" + showAll + ")。");
+        }
     }
 
     /// <summary>房主: 回播旧座位的真实生死(按"在场"判定)。</summary>
@@ -256,7 +579,27 @@ internal static class MeetingProxy
             try { alive = !p.IsDead; } catch { }
             finally { EndSeatsPresent(); }
 
-            NebulaStateWire.SendRaw(new[] { Kind, e.OldId, e.NewId, 1, alive ? 1 : 0 });
+            // 第 6 位: 旧座位投没投票。原版的会议同步不会让其他人那里的旧座位亮起"已投票",
+            // 由房主每 0.5 秒随生死一起回播, 其他人按它点亮标记(只显示状态, 不碰计票)。
+            var voted = false;
+            try
+            {
+                var meeting = MeetingHud.Instance;
+                if (meeting != null)
+                {
+                    foreach (var area in meeting.playerStates)
+                    {
+                        if (area != null && area.PlayerId.Value == e.OldId && area.DidVote)
+                        {
+                            voted = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            e.HostVoted = voted;
+            NebulaStateWire.SendRaw(new[] { Kind, e.OldId, e.NewId, 1, alive ? 1 : 0, voted ? 1 : 0 });
         }
     }
 
@@ -508,7 +851,7 @@ internal static class MeetingProxy
             var id = (int)area.PlayerId.Value;
             present.Add(id);
 
-            if (hide.Contains(id))
+            if (hide.Contains(id) || IsRetiredOldIdentity(id))
             {
                 if (area.gameObject.activeSelf)
                 {
@@ -1153,7 +1496,71 @@ internal static class MeetingProxy
         seat.SetVote((byte)target);
         meeting.SetDirtyBit(1U);
         NebulaResumeEntry.Log("会议代坐(房主): 已替旧座位 " + oldId + " 记票 → 目标 " + target + "(票数 " + weight + ")。");
+
+        // NoS 自己收票时会在"显示投票状态"打开时发一条"XX 已投票"聊天提示;
+        // 走这条兜底通道收下的票原来没有这一步, 全场聊天框就看不到。这里补上, 条件与 NoS 相同。
+        try
+        {
+            if (ShowVoteStateAll(meeting) && PlayerControl.LocalPlayer != null)
+            {
+                // ★ 用新身体的 playerId 发, 不用旧座位的:
+                //   聊天提示在每个客户端上按 GameData.GetPlayerById(编号) 找发言人, 找不到就整条丢弃。
+                //   重连者以新身份回来后, 旧身份已经从其他人的 GameData 里移除(房主本机可能还留着,
+                //   所以房主自己看得到、别人看不到)。新身体人人都有, 名字和外观与原来一致。
+                // 只在本机显示: 房主广播的提示其他客户端实测全部丢弃(只有房主自己看得到)。
+                //   其他人(含重连者本人)收到房主每 0.5 秒的投票状态回播后各自在本机弹出, 见 OnReceived。
+                if (_byOld.TryGetValue(oldId, out var entry) && !entry.NoteShown)
+                {
+                    entry.NoteShown = true;
+                    ShowVotedNoteLocal(meeting, entry, "房主收票");
+                }
+            }
+        }
+        catch (System.Exception ex)
+        {
+            NebulaResumeEntry.Log("会议代坐(房主): 发\"已投票\"聊天提示失败: " + ex.Message);
+        }
         try { meeting.CheckForEndVoting(); } catch { }
+    }
+
+    /// <summary>
+    ///     在本机聊天框弹出旧座位的"XX 已投票"提示(与 NoS 的提示同一条原版路径, 只是不经网络)。
+    /// </summary>
+    /// <remarks>
+    ///     发言人优先用旧身份(本机还有就用), 否则用新身体 —— 名字和外观与原来一致。
+    ///     条件与 NoS 相同: 只在开着"显示投票状态"时显示。
+    /// </remarks>
+    private static void ShowVotedNoteLocal(MeetingHud meeting, Entry e, string why)
+    {
+        try
+        {
+            if (!ShowVoteStateAll(meeting) || GameData.Instance == null)
+            {
+                return;
+            }
+
+            var info = GameData.Instance.GetPlayerById((byte)e.OldId);
+            var usedId = e.OldId;
+            if (info == null && e.NewId >= 0 && e.NewId <= 254)
+            {
+                info = GameData.Instance.GetPlayerById((byte)e.NewId);
+                usedId = e.NewId;
+            }
+
+            var chat = HudManager.Instance?.Chat;
+            if (info == null || chat == null)
+            {
+                NebulaResumeEntry.Log("会议代坐: 旧座位 " + e.OldId + " 的\"已投票\"提示没显示(找不到发言人或聊天框, " + why + ")。");
+                return;
+            }
+
+            chat.AddChatNote(info, (ChatNoteTypes)0);
+            NebulaResumeEntry.Log("会议代坐: 已在本机显示旧座位 " + e.OldId + " 的\"已投票\"提示(发言人编号 " + usedId + ", " + why + ")。");
+        }
+        catch (System.Exception ex)
+        {
+            NebulaResumeEntry.Log("会议代坐: 显示\"已投票\"提示失败: " + ex.GetType().Name + " : " + ex.Message);
+        }
     }
 
     /// <summary>
@@ -1191,6 +1598,20 @@ internal static class MeetingProxy
 
     internal static void Install(Harmony harmony)
     {
+        try
+        {
+            var update = AccessTools.Method(typeof(MeetingHud), "Update");
+            if (update != null)
+            {
+                harmony.Patch(update, postfix: new HarmonyMethod(typeof(MeetingProxy).GetMethod(nameof(MeetingUpdatePostfix), BindingFlags.Static | BindingFlags.NonPublic)));
+                NebulaResumeEntry.Log("会议代坐: 已挂 MeetingHud.Update(非房主保持代坐旧座位的已投票标记)。");
+            }
+        }
+        catch (System.Exception e)
+        {
+            NebulaResumeEntry.Log("会议代坐: 挂载 MeetingHud.Update 失败: " + e.Message);
+        }
+
         try
         {
             var didVote = AccessTools.Method(typeof(MeetingHud), nameof(MeetingHud.DidVote));

@@ -210,6 +210,21 @@ NebulaResume.zip          成品包，直接放进 Addons
 
 ### 更新记录
 
+**v3.0**（配合 Fmpostor Max-800.2）
+
+- 修复会议中重连的玩家投票后，全场看不到他的“已投票”标记（票照常计入、结束投票也会等他）。现在按 NOS 的“显示投票状态”选项显示（房主每 0.5 秒把旧座位是否已投票回播给全场，所有玩家都能看到，不只是房主；聊天框也会出现“XX 已投票”提示）；选项关闭时只有他自己看得到，与原版一致。
+- 修复会议中重连的玩家投票后，聊天框没有弹出“某某已投票”的提示（只有房主能看到）。原因是提示用的是旧身份的编号，而旧身份在其他人那里已经被移除，游戏找不到这个人就把提示丢掉了；现在由每个客户端根据房主每 0.5 秒回播的投票状态在本机弹出这条提示（重连者本人也能看到），不再依赖网络转发。
+- 修复房主的会议界面里重连过的玩家出现两次：房主本机还留着他的旧身份（已断线），原版会议会给它建一个打叉的名牌，和重连回来的新身体并排显示。现在已经以新身份回来的旧身份在会议里一律收起（正在代坐的旧座位除外），所有人看到的名牌一致。
+- 重连后技能冷却接着掉线前的算：以前职业 / 附加职业的技能（含击杀）回来后冷却全部从头计时。现在本机对局中每秒记一次冷却，重连恢复后如果掉线期间没有开过会，就按“剩余冷却 − 掉线时长”写回去（只会缩短，不会变长）；开过会就不处理，因为散会后 NoS 本来就会重新计算冷却。记录只存在本机内存里，游戏关掉重开过就照旧从头计时。
+- 会议快结束才进来的兜底：如果本机的会议还停在投票，而房主那边已经展示结果或进入放逐动画（超过 2 秒），插件会主动退出房间，并提示“会议重连时间过晚……请稍后输入房间号完成重连”。主动退出时服务器会把位置原样还回来，散会后再进就是普通重连；不会再卡住全房的散会结算，也不会被其他插件当成卡同步的人踢掉（被踢的人不保留位置）。正常情况下服务器已经不会在这时放人进来（Fmpostor Max-800.2）。
+- 性能优化（不改变功能）：类型查找结果缓存（原来每次都遍历全部程序集）；每帧的失效玩家检查不再反复反射、不再每帧做枚举转文字；心跳日志改为每 30 秒一条。
+- NOS 对局记录 / 地图动态复盘里，重连的人前后对得上：
+  - 断线后本回合剩下的轨迹改用重连回来的身体继续记录，不再停在地图原点变成灵魂；
+  - 生成对局记录时把同一个人的几个身份合并成一个（保留仍在房间里的那个），轨迹、事件、投票改用同一个编号，玩家列表只有一行；
+  - 房主结算前清理掉的旧身份也能对上，房主那份记录不再丢失此人重连之前的轨迹；游戏内历史回看也不会因查不到这个身份而出错。
+  - 读取 NOS 对局记录的其它插件拿到的也是合并后的记录。
+- 检查了“会议中重连的玩家被赌怪等会议技能击杀”的情况：旧座位在 NOS 里按已断线处理，会议技能不会指向它，不会出现卡死或报错；被放逐的情况照旧按灵魂续局。
+
 **v2.0**（配合 Fmpostor Max-800.0）
 
 - 会议中重连：会议进行中回来的人以原身份的座位投票，散会后续局。
@@ -434,6 +449,21 @@ NebulaResume.zip          ready-made package for Addons
 ```
 
 ### Changelog
+
+**v3.0** (pairs with Fmpostor Max-800.2)
+
+- Fixed the "voted" marker not showing for a player who rejoined during a meeting (their vote was counted and the meeting waited for it, but nobody could see it). The marker now follows NOS's "show vote state" option, and every player sees it, not only the host (the host re-sends whether the old seat has voted every 0.5 seconds), along with the "X has voted" line in chat; with the option off only that player sees it, as in vanilla NOS.
+- Fixed the "X has voted" chat note not appearing for a player who rejoined during a meeting (only the host saw it). The note used the old identity's id, which the other clients had already removed, so the game dropped the note; each client now shows the note itself when the host's twice-a-second vote-state echo says the seat has voted (the rejoined player sees it too), instead of relying on the broadcast.
+- Fixed a rejoined player appearing twice in the host's meeting screen: the host still keeps the player's old identity (marked disconnected), and the vanilla meeting gave it a crossed-out plate next to the body the player came back with. Old identities whose player has returned are now hidden in meetings (except a seat currently being voted from), so everyone sees the same plates.
+- Cooldowns carry on after a reconnect: abilities from the role and modifiers (kills included) used to restart their cooldowns from full. The add-on now records cooldowns once a second during play; after a resume, if no meeting happened while the player was away, it writes back the remaining time minus the time spent offline (only ever shorter, never longer). If a meeting happened, nothing changes, because NOS resets cooldowns after a meeting anyway. The record lives only in the game's memory, so restarting the game falls back to full cooldowns.
+- Safety net for joins at the very end of a meeting: if the local meeting is still on voting while the host is already showing the results or in the exile scene (for more than 2 seconds), the add-on leaves the room and tells the player they rejoined too late and should enter the room code again shortly. Leaving on purpose makes the server hand the slot back, so rejoining after the meeting is an ordinary reconnect; the room no longer gets stuck settling the meeting, and other add-ons no longer kick the player for holding up the sync (kicked players lose their slot). Normally the server already refuses joins at that point (Fmpostor Max-800.2).
+- Performance work that doesn't change behaviour: type lookups are cached (they used to scan every loaded assembly each time); the per-frame stale-player check no longer repeats reflection or converts an enum to text every frame; the heartbeat log line is written every 30 seconds.
+- Reconnected players line up in NOS game records / the map replay:
+  - for the rest of the turn in which they dropped, their track continues from the body they came back with, instead of a ghost parked at the map origin;
+  - when the record is written, a player's identities are merged into one (the one still in the room is kept), so tracks, events and votes use one id and the player list shows one row;
+  - identities the host cleaned up before the game ended are matched too, so the host's record keeps the player's tracks from before the reconnect; the in-game history viewer no longer fails to find that identity.
+  - Other add-ons that read NOS game records get the merged record.
+- Checked the case of a rejoined player being killed in a meeting by the Guesser or similar abilities: NOS treats the old seat as disconnected, so meeting abilities never target it and nothing hangs or throws; being exiled still resumes the player as a ghost.
 
 **v2.0** (pairs with Fmpostor Max-800.0)
 

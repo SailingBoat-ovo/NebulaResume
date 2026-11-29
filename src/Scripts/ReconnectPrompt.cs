@@ -163,11 +163,17 @@ internal static class ReconnectPrompt
     /// <summary>失败是否因为会议进行中(决定用哪条文案)。</summary>
     private static bool _failedByMeeting;
 
+    /// <summary>这次失败是"会议快结束才进来, 本机赶不上散会"(见 LateMeetingGuard)。</summary>
+    private static bool _failedByLateMeeting;
+
     /// <summary>失败提示是否已经弹过(避免回主菜单后反复弹)。</summary>
     private static bool _failedShown;
 
     // ── 本次进房的重连/入场尝试 ──
     private static bool _attemptOpen;
+
+    /// <summary>当前是否处于一次还没完成的重连尝试中。</summary>
+    internal static bool AttemptOpen => _attemptOpen;
     private static float _attemptAt;
 
     /// <summary>尝试的有效期(秒): 超过还没成功也没断开, 之后的掉线按普通掉线处理。</summary>
@@ -216,18 +222,20 @@ internal static class ReconnectPrompt
     ///     标记"这一次重连失败了"。回到主菜单后提示。
     ///     调用点: 本机因会议进行中主动拒绝(byMeeting = true)。
     /// </summary>
-    internal static void MarkReconnectFailed(string why, bool byMeeting = false)
+    internal static void MarkReconnectFailed(string why, bool byMeeting = false, bool lateMeeting = false)
     {
         _attemptOpen = false;
 
         if (_failed)
         {
             _failedByMeeting |= byMeeting;
+            _failedByLateMeeting |= lateMeeting;
             return;
         }
 
         _failed = true;
         _failedByMeeting = byMeeting;
+        _failedByLateMeeting = lateMeeting;
         NebulaResumeEntry.Log("重连失败: " + why + " → 回到主菜单后提示玩家(不计入重连上限)。");
     }
 
@@ -237,13 +245,23 @@ internal static class ReconnectPrompt
         _failed = false;
         _wasInRoom = false;
         _notified = true;
-        ShowFailedNotice(_failedByMeeting);
+        ShowFailedNotice(_failedByMeeting, _failedByLateMeeting);
         _failedByMeeting = false;
+        _failedByLateMeeting = false;
     }
 
     /// <summary>回主菜单后的"重连失败"提示。</summary>
-    private static void ShowFailedNotice(bool byMeeting)
+    private static void ShowFailedNotice(bool byMeeting, bool lateMeeting = false)
     {
+        if (lateMeeting)
+        {
+            QueueHint(Text("prompt.lateMeeting",
+                "【断线重连】会议重连时间过晚, 为避免造成当前房间的散会结算故障, 服务端暂时请您出来休息。"
+                + "你的位置依然保留, 请稍后重新连接这台服务器并输入房间号 %CODE% 完成重连, 本次不计入重连次数。"),
+                "会议过晚提示");
+            return;
+        }
+
         var message = byMeeting
             ? Text("prompt.meetingRefused",
                 "【断线重连】会议进行中, 本次重连已取消。请等会议结束后重新连接这台服务器并输入房间号 %CODE%。"

@@ -1,5 +1,5 @@
 // ============================================================
-// Entry.cs — NebulaResume 插件入口  v2.0
+// Entry.cs — NebulaResume 插件入口  v3.0
 //
 // 本插件是【Fmpostor 服务端断线重连功能】的客户端衔接层。
 // 它不做任何判定: 谁可以重连、保槽多久、要不要恢复, 全部由服务端决定。
@@ -51,7 +51,7 @@ public class NebulaResumeEntry
 
     public static void Preprocess(NebulaPreprocessor preprocessor)
     {
-        Log("===== NebulaResume loaded (v2.0) =====");
+        Log("===== NebulaResume loaded (v3.0) =====");
         Log("采集/恢复: 主职业 + 幽灵职业 + 附加职业 + 生死");
 
         // 用 MonoBehaviour 驱动采集。
@@ -86,6 +86,7 @@ public class NebulaResumeEntry
             MeetingDefer.Install(harmony);
             MeetingProxy.Install(harmony);
             EndSummary.Install(harmony);
+            ReplayMerge.Install(harmony);
         }
         catch (System.Exception e)
         {
@@ -542,6 +543,9 @@ public class NebulaResumeEntry
 
             // 本次重连已成功 → 之后再掉线按普通掉线提示, 不再算"重连失败"。
             ReconnectPrompt.NoteAttemptSucceeded();
+
+            // 技能冷却接着掉线前的算(掉线后没开过会时), 见 CooldownKeeper。
+            try { CooldownKeeper.ScheduleRestore(); } catch { }
         }
         else
         {
@@ -1031,6 +1035,7 @@ public class NebulaResumeEntry
         new System.Collections.Generic.Dictionary<byte, int>();
 
     private static int _tickCount;
+    private static float _nextBeatAt;
 
     /// <summary>由 ResumeDriver 的 Update() 每帧调用。</summary>
     internal static void Tick()
@@ -1039,9 +1044,11 @@ public class NebulaResumeEntry
         {
             _tickCount++;
 
-            // 心跳: 每 300 帧打一条。用来区分"驱动没挂上"和"挂上了但没玩家/不在对局"。
-            if (_tickCount % 300 == 1)
+            // 心跳: 每 30 秒打一条(原来按帧数, 高帧率下几秒一条)。用来区分"驱动没挂上"和"挂上了但没玩家/不在对局"。
+            var beatNow = UnityEngine.Time.unscaledTime;
+            if (_tickCount == 1 || beatNow >= _nextBeatAt)
             {
+                _nextBeatAt = beatNow + 30f;
                 var hasGame = NebulaAPI.CurrentGame != null;
                 var players = hasGame ? Player.AllPlayers.Count() : 0;
 
@@ -1069,6 +1076,7 @@ public class NebulaResumeEntry
             try { MeetingDefer.Tick(); } catch { }
             try { MeetingProxy.Tick(); } catch { }
             try { RejoinPlacement.Tick(); } catch { }
+            try { CooldownKeeper.Tick(); } catch { }
             try { RejoinBanner.Tick(); } catch { }
 
             var now = UnityEngine.Time.unscaledTime;
@@ -1093,6 +1101,7 @@ public class NebulaResumeEntry
             // 会议状态广播(房主发, 其余客户端收): 必须在续局判定之前跑。
             try { MeetingFlag.Tick(); } catch { }
             try { TickBodylessMeetingRefusal(); } catch { }
+            try { LateMeetingGuard.Tick(); } catch { }
             try { ResumeTransition.TickHideLobbyUi(); } catch { }
             try { ResumeTransition.TickDataDiagnostics(); } catch { }
             try { ResumeTransition.TickDeferredRun(); } catch { }

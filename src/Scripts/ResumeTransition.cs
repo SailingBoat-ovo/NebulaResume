@@ -245,6 +245,25 @@ internal static class ResumeTransition
             + "): 会议进行中 → 不做过渡, 不应用状态, 立即把本机移出房间。");
     }
 
+    /// <summary>
+    ///     会议快结束才进来, 本机的会议赶不上房主的散会(见 LateMeetingGuard): 主动离开房间。
+    ///     主动离开在服务端是普通退出, 会议中进来的保槽会原样还回去; 被房主踢出则不会。
+    /// </summary>
+    internal static void RefuseByLateMeeting(string source)
+    {
+        if (RefusedByMeeting)
+        {
+            return;
+        }
+
+        RefusedByMeeting = true;
+        EndPending();
+        ReconnectPrompt.MarkReconnectFailed(source, true, lateMeeting: true);
+        _kickPending = true;
+        NebulaResumeEntry.Log("重连拒绝(" + source
+            + "): 房主的会议已经散会, 本机的会议还停在投票 → 主动离开房间, 保槽由服务端归还, 散会后再进。");
+    }
+
     /// <summary>清掉拒绝标记(离开房间后调用, 否则下一次加入会一直被拒)。</summary>
     internal static void ClearRefusal()
     {
@@ -1146,7 +1165,40 @@ internal static class ResumeTransition
     /// <summary>
     ///     按名字找类型。先查已加载程序集, 避免每次都全程序集扫描。
     /// </summary>
+    // 类型查找结果缓存: 原来每次都要遍历全部已加载程序集, 而很多周期检查会反复查同一个类型。
+    //   找到的直接记住; 没找到的 5 秒内不再重找(程序集晚加载时仍能找到)。
+    private static readonly Dictionary<string, System.Type> _typeCache = new();
+    private static readonly Dictionary<string, float> _typeMissAt = new();
+
     private static System.Type? FindType(string name)
+    {
+        if (_typeCache.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        var now = 0f;
+        try { now = UnityEngine.Time.unscaledTime; } catch { }
+        if (_typeMissAt.TryGetValue(name, out var missAt) && now - missAt < 5f)
+        {
+            return null;
+        }
+
+        var found = FindTypeUncached(name);
+        if (found != null)
+        {
+            _typeCache[name] = found;
+            _typeMissAt.Remove(name);
+        }
+        else
+        {
+            _typeMissAt[name] = now;
+        }
+
+        return found;
+    }
+
+    private static System.Type? FindTypeUncached(string name)
     {
         try
         {

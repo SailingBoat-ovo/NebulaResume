@@ -176,6 +176,9 @@ internal static class RejoinBanner
             var name = ReadString(frame, ref i);
             var code = ReadString(frame, ref i);
 
+            // 记下旧编号: 之后的会议里不再给这个旧身份显示名牌(见 MeetingProxy)。
+            try { MeetingProxy.NoteRejoined(playerId); } catch { }
+
             // 服务端可能因重试发两次: 同一个人 10 秒内只显示一次。
             var now = Time.unscaledTime;
             if (_recent.TryGetValue(playerId, out var last) && now - last < 10f)

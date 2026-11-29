@@ -323,6 +323,7 @@ internal static class StalePlayerSweep
         if (ok)
         {
             _purged.Add(pid);
+            ReplayMerge.NotePurged(ngm, pid, p);
         }
 
         return ok;
@@ -754,6 +755,8 @@ internal static class StalePlayerSweep
         catch { }
     }
 
+    private static object? _runningState;
+
     /// <summary>NoS 对局是否处于"进行中"(Initialized)。</summary>
     private static bool IsGameRunning()
     {
@@ -777,7 +780,24 @@ internal static class StalePlayerSweep
             }
 
             var state = _ngmState.GetValue(ngm);
-            return state != null && state.ToString() == "Initialized";
+            if (state == null)
+            {
+                return false;
+            }
+
+            // 每帧调用: 只在第一次把枚举转成文字, 之后直接比较取到的枚举值。
+            if (_runningState == null)
+            {
+                if (state.ToString() != "Initialized")
+                {
+                    return false;
+                }
+
+                _runningState = state;
+                return true;
+            }
+
+            return _runningState.Equals(state);
         }
         catch
         {
@@ -790,15 +810,22 @@ internal static class StalePlayerSweep
     ///     Il2Cpp 的 UnityEngine.Object 比较 null 时会走 Unity 的存活判定,
     ///     对已 Destroy 的对象返回 true(== null), 本身不会碰原生内存。
     /// </summary>
+    private static readonly Dictionary<System.Type, PropertyInfo?> _bodyProps = new();
+
     private static bool HasLiveBody(Player p)
     {
         try
         {
+            // 每帧每人一次: 属性按类型缓存, 不再每次反射查找。
             var t = p.GetType();
-            var prop = t.GetProperty("MyControl",
+            if (!_bodyProps.TryGetValue(t, out var prop))
+            {
+                prop = t.GetProperty("MyControl",
                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
                        ?? t.GetProperty("VanillaPlayer",
                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _bodyProps[t] = prop;
+            }
 
             if (prop == null)
             {

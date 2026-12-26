@@ -122,6 +122,19 @@ internal static class NebulaStateWire
     internal const int KindMeeting = 10;
 
     /// <summary>
+    ///     服务端权威确认帧(服务端 → 全体)。格式: [17, 协议版本, 能力标志, 保槽秒数]
+    ///     只有 Fmpostor 服务端会下发此帧; 非 Fmpostor 服务端永远不会发送,
+    ///     客户端据此确保绝不在其他服务端或关闭重连的房间弹出重连提示。
+    /// </summary>
+    internal const int KindServerAck = 17;
+
+    /// <summary>服务端确认标志: 本服务端与本房间已启用断线重连。</summary>
+    internal const int ServerAckFlagReconnect = 1 << 0;
+
+    /// <summary>服务端确认标志: 本服务端已启用房主断线重连。</summary>
+    internal const int ServerAckFlagHostReconnect = 1 << 1;
+
+    /// <summary>
     ///     进程名 —— 服务端必须用同一个字符串算哈希。
     ///     ⚠️ 改名就等于换协议, 两端要一起改。
     /// </summary>
@@ -278,6 +291,14 @@ internal static class NebulaStateWire
             //   这里直接丢弃 —— 上报帧只对服务端有意义。
             if (kind == KindReport)
             {
+                return;
+            }
+
+            // ── kind=17 服务端重连能力确认(服务端 → 全体) ──
+            //   周期广播, 仅在状态变化时由 ReconnectPrompt 记录一次日志, 不刷屏。
+            if (kind == KindServerAck)
+            {
+                ReconnectPrompt.OnServerAck(frame);
                 return;
             }
 

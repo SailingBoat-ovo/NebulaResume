@@ -1,5 +1,5 @@
 // ============================================================
-// Entry.cs — NebulaResume 插件入口  v3.0
+// Entry.cs — NebulaResume 插件入口  v3.1
 //
 // 本插件是【Fmpostor 服务端断线重连功能】的客户端衔接层。
 // 它不做任何判定: 谁可以重连、保槽多久、要不要恢复, 全部由服务端决定。
@@ -51,7 +51,7 @@ public class NebulaResumeEntry
 
     public static void Preprocess(NebulaPreprocessor preprocessor)
     {
-        Log("===== NebulaResume loaded (v3.0) =====");
+        Log("===== NebulaResume loaded (v3.1) =====");
         Log("采集/恢复: 主职业 + 幽灵职业 + 附加职业 + 生死");
 
         // 用 MonoBehaviour 驱动采集。

@@ -149,6 +149,7 @@ NOS 的职业、附加职业等状态是**每台客户端各存一份**的，服
 | 11 | 重连者 → 房主 | `[11, 请求者playerId]` | 请求全场职业 |
 | 12 | 房主 → 重连者 | `[12, 目标playerId, 对象playerId, …状态]` | 逐人回复职业 |
 | 13 | 服务端 → 重连者 | `[13, 旧playerId]` | 会议中进入：这场会议坐旧身份的座位投票，散会后再续局 |
+| 17 | 服务端 → 全体 | `[17, 版本, 能力标志, 保槽秒数]` | 服务端确认帧：声明当前为 Fmpostor 服务端及断线重连/房主重连开启状态与保槽时长 |
 
 状态快照（v3）：
 
@@ -209,6 +210,13 @@ NebulaResume.zip          成品包，直接放进 Addons
 ```
 
 ### 更新记录
+
+**v3.1**（配合 Fmpostor Max-821.2）
+
+- 严格限制掉线提示触发条件：新增服务端确认帧 `kind=17`（需 Fmpostor Max-821.2+），只有 Fmpostor 服务端明确确认本房间开启断线重连，且玩家在对局进行中发生真实网络掉线（`Error` / `ClientTimeout` / `FocusLost` / `FocusLostBackground`）时才会在原生报错弹窗下方追加提示。
+- 其他服务端（官服 / 第三方私服）、房主或服务器踢出、封禁、房间解散、大厅/结算退出、手动离开游戏、观战者掉线、以及服务端未开启房主重连时的房主掉线均不再弹出重连提示；普通掉线不再在无原生弹窗时凭空弹出窗口。
+- 修复跨局退出或重连时 `DisconnectPopup` 中历史提示叠加、遮挡“好的”按钮的问题：追加前自动剥离旧 `【断线重连】` / `[Reconnect]` 段落，并在弹窗关闭及非重连报错时清理残留文本。
+- 提示文案改为直接展示服务端实际保槽时间，不再显示“其他服务器请忽略本条”。
 
 **v3.0**（配合 Fmpostor Max-800.2）
 
@@ -389,6 +397,7 @@ The first int of a frame is its kind:
 | 11 | reconnecter → host | `[11, requesterPlayerId]` | Request everyone's roles |
 | 12 | host → reconnecter | `[12, targetPlayerId, subjectPlayerId, …state]` | Role reply, one player per frame |
 | 13 | server → reconnecter | `[13, oldPlayerId]` | Joined during a meeting: vote from the old identity's seat, resume after the meeting |
+| 17 | server → all | `[17, version, serverFlags, graceSeconds]` | Server confirmation frame: confirms Fmpostor reconnect/host-reconnect status and grace period |
 
 State snapshot (v3):
 
@@ -449,6 +458,13 @@ NebulaResume.zip          ready-made package for Addons
 ```
 
 ### Changelog
+
+**v3.1** (pairs with Fmpostor Max-821.2)
+
+- Strict Fmpostor-only reconnect prompts: added server confirmation frame `kind=17` (requires Fmpostor Max-821.2+). The reconnect hint is now appended only when a Fmpostor server has explicitly confirmed reconnect is enabled for the room and the player experiences a genuine network drop during an active round (`Error` / `ClientTimeout` / `FocusLost` / `FocusLostBackground`).
+- Non-Fmpostor servers, host/server kicks, bans, room disbands, lobby or end-game exits, manual exits (hooking both `AmongUsClient.ExitGame` and `InnerNetClient.DisconnectInternal`), spectator drops, and host drops when `HostReconnect` is off no longer trigger any reconnect prompt. Ordinary drops no longer pop up a standalone `ShowCustom` window.
+- Fixed stacked reconnect notices overflowing and covering the OK button in `DisconnectPopup`: strips any previous `[Reconnect]` / `【断线重连】` block before appending and cleans leftover text when the popup closes.
+- Prompt now displays the server's actual grace period instead of the generic "ignore on other servers" disclaimer.
 
 **v3.0** (pairs with Fmpostor Max-800.2)
 

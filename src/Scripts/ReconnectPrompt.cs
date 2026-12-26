@@ -1,16 +1,21 @@
 // ============================================================
-// ReconnectPrompt.cs — 掉线提示  v27
+// ReconnectPrompt.cs — 掉线提示  v31 (方案 B: 仅 Fmpostor 真实网络掉线)
 //
-// ── 这一版做了什么 ─────────────────────────────────────────
-//   · 游戏自己的掉线报错(超时 / 被踢 / 服务器关闭 ...)原样显示, 不再被替换。
-//   · 非主动的断开: 在报错下方追加一段重连说明, 带上刚才的房间号,
-//     并写明只有帆船服务端(Fmpostor)的服务器才支持。
-//   · 游戏没有弹窗时(例如本插件主动退出), 才单独弹出这段说明。
+// ── 六道严格闸门(全部满足才追加重连提示) ─────────────────────
+//   1. Fmpostor 服务端确认: 本局收到过服务端下发的 kind=17 且开启重连
+//      (其他服务端永远不会发 kind=17 → 100% 静默)
+//   2. 房主身份核对: 房主本人掉线时还要求服务端开启了 HostReconnect
+//   3. 仅对局进行中: 大厅 / 结算界面离开一律不提示
+//   4. 观战者不提示: 观战席无保槽
+//   5. 非手动退出: 同时挂载 AmongUsClient.ExitGame 与 InnerNetClient.DisconnectInternal
+//   6. 断开原因白名单: 仅真实网络/连接中断(Error / ClientTimeout / FocusLost /
+//      FocusLostBackground)才提示; 房主踢出 / 服务器踢出 / 封禁 / 解散 / 反作弊一律不提示
 //
-// ── 设计原则 ───────────────────────────────────────────────
-//   · 只用游戏自带的 UI(DisconnectPopup), 不自绘任何窗口
-//   · 游戏原有弹窗的内容只追加、不删改
-//   · 提示只弹一次, 回到房间后自动复位
+// ── 弹窗防叠字与防凭空弹窗 ─────────────────────────────────
+//   · 普通网络掉线绝不主动调用 ShowCustom, 只在游戏原生断线报错弹窗下方追加
+//   · 追加前先剥离历史【断线重连】段落, 弹窗内永远最多 1 条当前房间提示
+//   · 弹窗关闭后清理已消费提示与残留文本, 杜绝跨局叠加
+//   · 仅本插件主动退出的"会议拒绝 / 会议过晚"路径允许单独 ShowCustom
 // ============================================================
 
 using HarmonyLib;
@@ -19,17 +24,86 @@ namespace NebulaResume;
 
 internal static class ReconnectPrompt
 {
-    /// <summary>上一帧是否处在房间/对局内 —— 用来识别"刚刚掉线"。</summary>
+    /// <summary>上一帧是否处在房间/对局内 —— 用来识别"刚刚离开房间"。</summary>
     private static bool _wasInRoom;
+
+    /// <summary>本次离开前是否处于【正在进行中的对局】(排除大厅与结算)。</summary>
+    private static bool _wasInActiveRound;
+
+    /// <summary>本次对局中本机是否为房主。</summary>
+    private static bool _wasHostInRound;
+
+    /// <summary>本次对局中本机是否为观战者。</summary>
+    private static bool _wasSpectatorInRound;
 
     /// <summary>本次断开是否已经提示过。</summary>
     private static bool _notified;
 
+    /// <summary>当前所在房间 ID(切换房间时自动重置服务端确认状态)。</summary>
+    private static int _lastRoomId;
+
+    // ── Fmpostor 服务端权威确认 (kind=17) ──
+    private static bool _serverAckReceived;
+    private static bool _serverAckReconnect;
+    private static bool _serverAckHostReconnect;
+    private static int _serverGraceSeconds;
+
     internal static void Install(Harmony harmony)
     {
-        // 只在游戏弹窗显示/改字之后补一段说明, 不改它原来的内容与逻辑。
         InstallPopupHooks(harmony);
-        NebulaResumeEntry.Log("掉线提示: 保留游戏原本的报错, 重连说明追加在下方。");
+        NebulaResumeEntry.Log("掉线提示: 仅在 Fmpostor 服务端对局中真实网络掉线时追加重连说明。");
+    }
+
+    /// <summary>收到服务端下发的 kind=17 确认帧: [17, protocolVersion, serverFlags, graceSeconds]。</summary>
+    internal static void OnServerAck(int[] frame)
+    {
+        try
+        {
+            if (frame == null || frame.Length < 4)
+            {
+                return;
+            }
+
+            if (frame[1] != RoomCapability.ProtocolVersion)
+            {
+                return;
+            }
+
+            var flags = frame[2];
+            var grace = frame[3] > 0 ? frame[3] : 0;
+            var reconnectOn = (flags & NebulaStateWire.ServerAckFlagReconnect) != 0;
+            var hostOn = (flags & NebulaStateWire.ServerAckFlagHostReconnect) != 0;
+
+            var changed = !_serverAckReceived
+                          || _serverAckReconnect != reconnectOn
+                          || _serverAckHostReconnect != hostOn
+                          || _serverGraceSeconds != grace;
+
+            _serverAckReceived = true;
+            _serverAckReconnect = reconnectOn;
+            _serverAckHostReconnect = hostOn;
+            _serverGraceSeconds = grace;
+
+            if (changed)
+            {
+                NebulaResumeEntry.Log("服务端确认(kind=17): Fmpostor 已响应, 断线重连="
+                    + (reconnectOn ? "开" : "关")
+                    + ", 房主重连=" + (hostOn ? "开" : "关")
+                    + ", 保槽=" + grace + "秒。");
+            }
+        }
+        catch { }
+    }
+
+    private static void ResetRoomSessionState()
+    {
+        _wasInActiveRound = false;
+        _wasHostInRound = false;
+        _wasSpectatorInRound = false;
+        _serverAckReceived = false;
+        _serverAckReconnect = false;
+        _serverAckHostReconnect = false;
+        _serverGraceSeconds = 0;
     }
 
     /// <summary>由 Entry.Tick 每帧调用。</summary>
@@ -64,12 +138,25 @@ internal static class ReconnectPrompt
 
                 _wasInRoom = true;
                 _notified = false;
-
-                // 回到房间 → 允许下一次"重连失败"再提示。
                 _failedShown = false;
 
-                // 记下"最近一次看到会议进行中"的时刻: MeetingFlag 的信息 3 秒就过期,
-                // 等被踢回主菜单再查往往已经看不到了。
+                // 大厅或结算阶段: 立即清掉"正在对局中"标记, 确保大厅/结算退出永不提示。
+                if (LobbyBehaviour.Instance != null
+                    || client.GameState == InnerNetClient.GameStates.Joined
+                    || client.GameState == InnerNetClient.GameStates.Ended)
+                {
+                    _wasInActiveRound = false;
+                    _wasHostInRound = false;
+                    _wasSpectatorInRound = false;
+                }
+                else if (ShipStatus.Instance != null && client.GameState == InnerNetClient.GameStates.Started)
+                {
+                    _wasInActiveRound = true;
+                    _wasHostInRound = client.AmHost;
+                    _wasSpectatorInRound = SpectatorSeat.AmSpectator;
+                }
+
+                // 记下"最近一次看到会议进行中"的时刻。
                 try
                 {
                     if (MeetingFlag.Active || ExileController.Instance != null)
@@ -82,14 +169,15 @@ internal static class ReconnectPrompt
                 return;
             }
 
-            // 已经回到主菜单: 如果这一次是"重连尝试失败", 优先进这个提示。
+            // 已经回到主菜单: 如果本插件明确标记了"重连尝试失败"(会议拒绝 / 会议过晚), 优先提示。
             if (_failed && !_failedShown)
             {
+                ResetRoomSessionState();
                 ShowFailedOnce();
                 return;
             }
 
-            // 从"在房间里"变成"不在房间" → 刚刚断开。
+            // 从"在房间里"变成"不在房间" → 刚刚离开房间。
             if (!_wasInRoom)
             {
                 return;
@@ -97,64 +185,143 @@ internal static class ReconnectPrompt
 
             _wasInRoom = false;
 
+            // 快照本局状态后立即清零, 防止串到下一局或别的服务器。
+            var wasInActiveRound = _wasInActiveRound;
+            var wasHostInRound = _wasHostInRound;
+            var wasSpectatorInRound = _wasSpectatorInRound;
+            var serverAckReceived = _serverAckReceived;
+            var serverAckReconnect = _serverAckReconnect;
+            var serverAckHostReconnect = _serverAckHostReconnect;
+            var serverGraceSeconds = _serverGraceSeconds;
+            ResetRoomSessionState();
+
             var attemptOpen = _attemptOpen && now - _attemptAt < AttemptWindowSeconds;
-            _attemptOpen = false;   // 尝试只属于这一次进房
+            _attemptOpen = false;
 
             if (_notified)
             {
                 return;
             }
 
-            // 玩家自己主动退出游戏的(那不是掉线)。
-            //   注: 本插件"会议中拒绝"也是用 ExitGame 退出的, 但那条路径已经提前置了 _failed。
-            var reason = client.LastDisconnectReason.ToString();
-            var voluntary = reason == "ExitGame" || reason == "IntentionalLeaving" || reason == "NewConnection";
+            var effectiveReason = ResolveDisconnectReason(client, now);
+            var reasonName = effectiveReason.ToString();
+            var manualExit = IsManualExitReason(effectiveReason) || (now - _manualExitAt < ManualExitWindowSeconds);
 
-            // 玩家自己点了退出(ExitGame 被调用, 且不是本插件发起的):
-            //   游戏的 LastDisconnectReason 在主动退出时不一定会更新(可能还是上一次的值),
-            //   所以以"刚刚调用过退出"为准。服务端对主动退出也不保留位置, 不能再提示"可以重连"。
-            if (now - _manualExitAt < ManualExitWindowSeconds)
+            if (manualExit)
             {
-                voluntary = true;
-            }
-
-            NebulaResumeEntry.Log("离开房间: 原因=" + reason + (voluntary ? "(主动退出, 不提示重连)" : "(非主动断开)") + "。");
-
-            if (!voluntary)
-            {
-                // ── 判"重连失败"(而不是普通掉线) ──
-                //
-                //   ① 本次进房有一次【尚未完成】的重连/入场尝试(收到过 kind=3/kind=2 或
-                //      已被判定为观战者, 但还没恢复成功)。成功之后的掉线不算 ——
-                //      这正是早先"普通掉线弹重连失败"串台的原因。
-                //   ② 刚进房不久(中途加入者)就在会议期间被移出(典型: 房主踢出会议中接入的连接)。
-                //      这种情况服务端可能根本没来得及发 kind=3, 只能靠时间判断。
-                var meetingRecently = now - _meetingSeenAt < MeetingSeenWindowSeconds;
-                var shortVisit = now - _roomEnteredAt < ShortVisitSeconds;
-
-                //   ⚠️ ② 只在本次进房【没有成功恢复过】时才算: 已经回到对局的人,
-                //      之后在会议里被踢/掉线是普通掉线, 不是"重连失败"。
-                if (attemptOpen || (shortVisit && meetingRecently && !_succeededThisVisit))
-                {
-                    _notified = true;
-                    _failed = true;
-                    _failedByMeeting = meetingRecently;
-                    NebulaResumeEntry.Log("重连失败: 本次进房的尝试未完成就被断开(原因=" + reason
-                        + ", 会议中=" + meetingRecently + ")。");
-                    ShowFailedOnce();
-                    return;
-                }
-            }
-
-            if (voluntary)
-            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(手动退出, 不提示重连)。");
                 return;
             }
 
+            // ── 判"重连尝试失败"(仅在已确认为 Fmpostor 重连尝试时才生效) ──
+            var meetingRecently = now - _meetingSeenAt < MeetingSeenWindowSeconds;
+            var shortVisit = now - _roomEnteredAt < ShortVisitSeconds;
+            var serverConfirmed = serverAckReceived && serverAckReconnect;
+
+            if (attemptOpen || (serverConfirmed && shortVisit && meetingRecently && !_succeededThisVisit && !IsBannedReason(effectiveReason)))
+            {
+                _notified = true;
+                _failed = true;
+                _failedByMeeting = meetingRecently;
+                NebulaResumeEntry.Log("重连失败: 本次进房的尝试未完成就被断开(原因=" + reasonName
+                    + ", 会议中=" + meetingRecently + ")。");
+                ShowFailedOnce();
+                return;
+            }
+
+            // ── 闸门 1: 必须是 Fmpostor 服务端明确确认过支持断线重连 ──
+            if (!serverAckReceived)
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(未收到 Fmpostor 服务端确认, 非帆船服或未开启, 不提示重连)。");
+                return;
+            }
+
+            if (!serverAckReconnect)
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(服务端或房主已关闭断线重连, 不提示重连)。");
+                return;
+            }
+
+            // ── 闸门 2: 必须是对局进行中掉线(大厅 / 结算离开不提示) ──
+            if (!wasInActiveRound)
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(非对局进行中, 不提示重连)。");
+                return;
+            }
+
+            // ── 闸门 3: 观战者没有保槽 ──
+            if (wasSpectatorInRound)
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(观战者无保槽, 不提示重连)。");
+                return;
+            }
+
+            // ── 闸门 4: 房主本人掉线必须服务端开启了房主重连 ──
+            if (wasHostInRound && !serverAckHostReconnect)
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(本机为房主且服务端未开启房主重连, 不提示重连)。");
+                return;
+            }
+
+            // ── 闸门 5: 严格断开原因白名单(仅真实网络掉线; 踢出 / 封禁 / 解散 / 反作弊全部不提示) ──
+            if (!IsNetworkDropReason(effectiveReason))
+            {
+                NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(非网络掉线, 例如踢出/封禁/房间解散, 不提示重连)。");
+                return;
+            }
+
+            NebulaResumeEntry.Log("离开房间: 原因=" + reasonName + "(Fmpostor 对局中真实网络掉线, 准备追加重连说明)。");
             _notified = true;
-            ShowNativeNotice();
+            ShowNativeNotice(serverGraceSeconds);
         }
         catch { }
+    }
+
+    private static DisconnectReasons ResolveDisconnectReason(AmongUsClient client, float now)
+    {
+        if (now - _lastDisconnectCallAt < RecentDisconnectCallSeconds)
+        {
+            return _lastDisconnectCallReason;
+        }
+
+        return client.LastDisconnectReason;
+    }
+
+    private static bool IsManualExitReason(DisconnectReasons reason)
+    {
+        var code = (int)reason;
+        if (code == 0 || code == 208 || code == 210)
+        {
+            return true;
+        }
+
+        var name = reason.ToString();
+        return name == "ExitGame" || name == "IntentionalLeaving" || name == "NewConnection";
+    }
+
+    private static bool IsBannedReason(DisconnectReasons reason)
+    {
+        return (int)reason == 6 || reason.ToString() == "Banned";
+    }
+
+    /// <summary>
+    ///     严格白名单: 只有真正的网络/连接中断才会由 Fmpostor 服务端保槽。
+    ///     Kicked(7) / Banned(6) / Custom(8) / Hacking(10) / Destroy(16) / ServerRequest(19)
+    ///     / LobbyInactivity(104) / Unknown(255) 等全部排除。
+    /// </summary>
+    private static bool IsNetworkDropReason(DisconnectReasons reason)
+    {
+        var code = (int)reason;
+        if (code == 17 || code == 207 || code == 209 || code == 215)
+        {
+            return true;
+        }
+
+        var name = reason.ToString();
+        return name == "Error"
+               || name == "ClientTimeout"
+               || name == "FocusLost"
+               || name == "FocusLostBackground";
     }
 
     /// <summary>本次进房是否已经出现过"重连失败"的迹象(被房主踢出/被拒绝)。</summary>
@@ -250,52 +417,40 @@ internal static class ReconnectPrompt
         _failedByLateMeeting = false;
     }
 
-    /// <summary>回主菜单后的"重连失败"提示。</summary>
+    /// <summary>回主菜单后的"重连失败"提示(插件主动退出时游戏不弹窗, 允许单独弹出)。</summary>
     private static void ShowFailedNotice(bool byMeeting, bool lateMeeting = false)
     {
         if (lateMeeting)
         {
             QueueHint(Text("prompt.lateMeeting",
                 "【断线重连】会议重连时间过晚, 为避免造成当前房间的散会结算故障, 服务端暂时请您出来休息。"
-                + "你的位置依然保留, 请稍后重新连接这台服务器并输入房间号 %CODE% 完成重连, 本次不计入重连次数。"),
-                "会议过晚提示");
+                + "你的位置依然保留, 请稍后重新连接这台服务器并输入房间号 %CODE% 完成重连, 本次不计入重连次数。", 0),
+                "会议过晚提示", allowStandalone: true);
             return;
         }
 
         var message = byMeeting
             ? Text("prompt.meetingRefused",
                 "【断线重连】会议进行中, 本次重连已取消。请等会议结束后重新连接这台服务器并输入房间号 %CODE%。"
-                + "你的位置依然保留, 本次不计入重连次数。")
+                + "你的位置依然保留, 本次不计入重连次数。", 0)
             : Text("prompt.reconnectFailed",
                 "【断线重连】这次重连没有成功(可能是会议正在进行或网络问题)。你的位置依然保留, "
-                + "稍后重新连接这台服务器并输入房间号 %CODE% 再试一次, 失败不计入重连次数。"
-                + "注意: 只有使用帆船服务端(Fmpostor)的服务器才支持断线重连。");
-        QueueHint(message, "重连失败提示");
+                + "稍后重新连接这台服务器并输入房间号 %CODE% 再试一次, 失败不计入重连次数。", 0);
+        QueueHint(message, "重连失败提示", allowStandalone: true);
     }
 
-    /// <summary>普通的意外掉线: 在游戏原本的报错下面补一段"可以重连"的说明。</summary>
-    private static void ShowNativeNotice()
+    /// <summary>Fmpostor 对局中的真实网络掉线: 仅在游戏原本的掉线报错弹窗下方追加说明, 绝不凭空弹窗。</summary>
+    private static void ShowNativeNotice(int graceSeconds)
     {
-        // 房主关掉了断线重连: 不提示"可以重连", 游戏原本的掉线弹窗原样保留。
-        var allowed = true;
-        try { allowed = ResumeOptions.ReconnectAllowed; } catch { }
-        if (!allowed)
-        {
-            NebulaResumeEntry.Log("掉线提示: 本房间已关闭断线重连, 不显示重连说明。");
-            return;
-        }
-
         QueueHint(Text("prompt.disconnected",
-            "【断线重连】这局还能回去: 重新连接这台服务器, 输入房间号 %CODE% 即可回到原来的对局, 职业和进度都会保留。"
-            + "注意: 只有使用帆船服务端(Fmpostor)的服务器才支持断线重连, 其他服务器请忽略本条。"), "掉线提示");
+            "【断线重连】这局还能回去: 位置保留约 %GRACE%, 重新连接这台服务器并输入房间号 %CODE% 即可回到原来的对局, 职业和进度都会保留。",
+            graceSeconds), "掉线提示", allowStandalone: false);
     }
 
-    // ── 附加说明: 不替换游戏的报错, 只在它下面追加 ──
-    //
-    //   游戏自己的掉线弹窗(原因: 超时 / 被踢 / 服务器关闭 ...)照常显示,
-    //   本插件只在原文末尾空一行补上重连说明和房间号。
-    //   弹窗还没出来时先挂起, 弹窗出现(DoShow / SetText / ShowCustom 之后)再补;
-    //   等一会儿游戏都没弹窗(例如本插件自己主动退出的情况), 才单独弹出说明。
+    // ── 附加说明: 仅追加到游戏报错下方, 追加前先剥离历史重连段落防叠字 ──
+
+    private const string MarkerZh = "【断线重连】";
+    private const string MarkerEn = "[Reconnect]";
 
     /// <summary>最近一次在房间里看到的房间号。</summary>
     private static string _lastRoomCode = "";
@@ -303,17 +458,34 @@ internal static class ReconnectPrompt
     private static string? _pendingHint;
     private static string _pendingTag = "";
     private static float _pendingAt;
+    private static bool _allowStandalone;
     private static bool _appending;
     private static bool _standaloneShown;
     private static bool _appendedOnce;
 
-    /// <summary>等游戏弹窗出现的时间(秒); 超过还没有就单独弹出说明。</summary>
+    /// <summary>等游戏弹窗出现的时间(秒); 仅 allowStandalone=true 时超过后单独弹出。</summary>
     private const float HintStandaloneAfter = 2f;
 
     /// <summary>挂起的说明最多保留多久(秒)。</summary>
-    private const float HintKeepSeconds = 20f;
+    private const float HintKeepSeconds = 15f;
 
-    private static string Text(string key, string fallback)
+    private static string FormatGrace(int graceSeconds, bool english)
+    {
+        if (graceSeconds <= 0)
+        {
+            return english ? "a few minutes" : "数分钟";
+        }
+
+        if (graceSeconds >= 60 && graceSeconds % 60 == 0)
+        {
+            var mins = graceSeconds / 60;
+            return english ? (mins + (mins == 1 ? " min" : " mins")) : (mins + " 分钟");
+        }
+
+        return english ? (graceSeconds + "s") : (graceSeconds + " 秒");
+    }
+
+    private static string Text(string key, string fallback, int graceSeconds)
     {
         string message;
         try { message = NebulaAPI.Language.Translate(key); } catch { message = ""; }
@@ -323,7 +495,10 @@ internal static class ReconnectPrompt
         }
 
         var code = string.IsNullOrEmpty(_lastRoomCode) ? "?" : _lastRoomCode;
-        return message.Replace("%CODE%", code);
+        var isEn = message.Contains(MarkerEn);
+        return message
+            .Replace("%CODE%", code)
+            .Replace("%GRACE%", FormatGrace(graceSeconds, isEn));
     }
 
     private static void RememberRoomCode(AmongUsClient client)
@@ -333,6 +508,13 @@ internal static class ReconnectPrompt
             var id = client.GameId;
             if (id != 0 && id != 32)
             {
+                if (_lastRoomId != 0 && _lastRoomId != id)
+                {
+                    // 换了新房间 → 立即清空上一个房间的服务端确认状态。
+                    ResetRoomSessionState();
+                }
+
+                _lastRoomId = id;
                 var code = InnerNet.GameCode.IntToGameName(id);
                 if (!string.IsNullOrEmpty(code))
                 {
@@ -343,18 +525,54 @@ internal static class ReconnectPrompt
         catch { }
     }
 
-    private static void QueueHint(string message, string tag)
+    private static void QueueHint(string message, string tag, bool allowStandalone)
     {
         _pendingHint = message;
         _pendingTag = tag;
         _pendingAt = UnityEngine.Time.unscaledTime;
+        _allowStandalone = allowStandalone;
         _standaloneShown = false;
         _appendedOnce = false;
-        NebulaResumeEntry.Log(tag + ": 等游戏的掉线弹窗出现后追加重连说明(房间号 " + _lastRoomCode + ")。");
-        TryAppend();
+        NebulaResumeEntry.Log(tag + ": 等待游戏掉线弹窗出现后追加重连说明(房间号 " + _lastRoomCode + ", 允许单独弹窗=" + allowStandalone + ")。");
+        if (TryAppend())
+        {
+            _appendedOnce = true;
+        }
     }
 
-    /// <summary>每帧: 弹窗出现就追加; 迟迟没有弹窗就单独弹出。</summary>
+    /// <summary>剥离弹窗正文里之前残留的【断线重连】/[Reconnect] 段落, 彻底防止跨局叠字。</summary>
+    private static string StripExistingHint(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return "";
+        }
+
+        var idxZh = text.IndexOf(MarkerZh, StringComparison.Ordinal);
+        var idxEn = text.IndexOf(MarkerEn, StringComparison.Ordinal);
+        var idx = -1;
+        if (idxZh >= 0 && idxEn >= 0)
+        {
+            idx = idxZh < idxEn ? idxZh : idxEn;
+        }
+        else if (idxZh >= 0)
+        {
+            idx = idxZh;
+        }
+        else if (idxEn >= 0)
+        {
+            idx = idxEn;
+        }
+
+        if (idx < 0)
+        {
+            return text;
+        }
+
+        return text.Substring(0, idx).TrimEnd('\r', '\n', ' ', '\t');
+    }
+
+    /// <summary>每帧: 弹窗出现就追加; 仅在 allowStandalone=true 且迟迟没有弹窗时单独弹出。</summary>
     private static void TickHint()
     {
         if (_pendingHint == null)
@@ -375,15 +593,7 @@ internal static class ReconnectPrompt
             return;
         }
 
-        // 已经追加到游戏的弹窗上过(玩家看到并关掉了): 不再单独弹第二次。
-        //   之前这里会在弹窗关掉 2 秒后又单独弹一遍, 就是"被踢时提示重复"。
-        //   说明继续挂着(到期自动作废): 游戏若换场景后重新弹出同一个报错, 仍会再追加到它上面。
-        if (_appendedOnce)
-        {
-            return;
-        }
-
-        if (_standaloneShown || age < HintStandaloneAfter)
+        if (_appendedOnce || !_allowStandalone || _standaloneShown || age < HintStandaloneAfter)
         {
             return;
         }
@@ -397,14 +607,13 @@ internal static class ReconnectPrompt
                 try { DestroyableSingleton<DisconnectPopup>.Instance.ShowCustom(_pendingHint); }
                 finally { _appending = false; }
 
-                // 说明继续挂着: 之后若游戏自己的弹窗盖上来, 仍会再追加一次。
                 NebulaResumeEntry.Log(_pendingTag + ": 游戏没有弹出掉线窗口, 单独显示重连说明。");
             }
         }
         catch { }
     }
 
-    /// <summary>弹窗开着且还没带说明 → 在原文后面追加。返回 true 表示说明已在弹窗上。</summary>
+    /// <summary>弹窗开着且还没带当前说明 → 剥离旧说明后再追加。返回 true 表示说明已在弹窗上。</summary>
     private static bool TryAppend()
     {
         var hint = _pendingHint;
@@ -433,12 +642,13 @@ internal static class ReconnectPrompt
             }
 
             var current = area.text ?? "";
-            if (current.Contains(hint))
+            var baseText = StripExistingHint(current);
+            var merged = string.IsNullOrWhiteSpace(baseText) ? hint : baseText + "\n\n" + hint;
+            if (current == merged)
             {
                 return true;
             }
 
-            var merged = string.IsNullOrWhiteSpace(current) ? hint : current + "\n\n" + hint;
             _appending = true;
             try { area.text = merged; }
             finally { _appending = false; }
@@ -452,29 +662,112 @@ internal static class ReconnectPrompt
         }
     }
 
-    private static void PopupPostfix()
+    private static void PopupPostfix(DisconnectPopup __instance)
     {
-        try { TryAppend(); } catch { }
+        try
+        {
+            if (_pendingHint == null)
+            {
+                // 当前没有待显示的重连提示(例如主动退出 / 被踢 / 非帆船服报错):
+                // 清理单例文本框里可能残留的旧【断线重连】段落, 绝不串台。
+                if (!_appending && __instance != null && __instance._textArea != null)
+                {
+                    var current = __instance._textArea.text ?? "";
+                    var cleaned = StripExistingHint(current);
+                    if (cleaned != current)
+                    {
+                        _appending = true;
+                        try { __instance._textArea.text = cleaned; }
+                        finally { _appending = false; }
+                    }
+                }
+
+                return;
+            }
+
+            if (TryAppend())
+            {
+                _appendedOnce = true;
+            }
+        }
+        catch { }
     }
 
-    // ── 手动退出 ──
+    /// <summary>弹窗关闭时清理已消费的提示并清除单体文本框里的残留重连段落。</summary>
+    private static void PopupClosePostfix(DisconnectPopup __instance)
+    {
+        try
+        {
+            if (_appendedOnce || _standaloneShown)
+            {
+                _pendingHint = null;
+                _appendedOnce = false;
+                _standaloneShown = false;
+            }
+
+            if (__instance != null && __instance._textArea != null)
+            {
+                var current = __instance._textArea.text ?? "";
+                var cleaned = StripExistingHint(current);
+                if (cleaned != current)
+                {
+                    _appending = true;
+                    try { __instance._textArea.text = cleaned; }
+                    finally { _appending = false; }
+                }
+            }
+        }
+        catch { }
+    }
+
+    // ── 手动退出与断开原因捕获 ──
     private static float _manualExitAt = -1000f;
     private const float ManualExitWindowSeconds = 15f;
+
+    private static DisconnectReasons _lastDisconnectCallReason;
+    private static float _lastDisconnectCallAt = -1000f;
+    private const float RecentDisconnectCallSeconds = 5f;
 
     /// <summary>本插件自己调用退出时置位, 不当成玩家手动退出。</summary>
     internal static bool PluginExiting;
 
-    private static void ExitGamePrefix()
+    private static void ExitGamePrefix(DisconnectReasons reason)
     {
         try
         {
+            var now = UnityEngine.Time.unscaledTime;
+            _lastDisconnectCallReason = reason;
+            _lastDisconnectCallAt = now;
+
             if (PluginExiting)
             {
                 return;
             }
 
-            _manualExitAt = UnityEngine.Time.unscaledTime;
-            _pendingHint = null;   // 退出前若有挂起的说明, 一并作废
+            _manualExitAt = now;
+            _pendingHint = null;
+        }
+        catch { }
+    }
+
+    private static void DisconnectInternalPrefix(DisconnectReasons reason)
+    {
+        try
+        {
+            var now = UnityEngine.Time.unscaledTime;
+            _lastDisconnectCallReason = reason;
+            _lastDisconnectCallAt = now;
+
+            if (PluginExiting)
+            {
+                return;
+            }
+
+            if (IsManualExitReason(reason))
+            {
+                _manualExitAt = now;
+                _pendingHint = null;
+            }
         }
         catch { }
     }
@@ -483,7 +776,8 @@ internal static class ReconnectPrompt
     {
         try
         {
-            var exit = AccessTools.Method(typeof(AmongUsClient), nameof(AmongUsClient.ExitGame));
+            var exit = AccessTools.Method(typeof(AmongUsClient), nameof(AmongUsClient.ExitGame), new[] { typeof(DisconnectReasons) })
+                       ?? AccessTools.Method(typeof(AmongUsClient), nameof(AmongUsClient.ExitGame));
             if (exit != null)
             {
                 harmony.Patch(exit, prefix: new HarmonyMethod(typeof(ReconnectPrompt), nameof(ExitGamePrefix)));
@@ -492,6 +786,20 @@ internal static class ReconnectPrompt
         catch (System.Exception e)
         {
             NebulaResumeEntry.Log("掉线提示: 挂载 AmongUsClient.ExitGame 失败: " + e.Message);
+        }
+
+        try
+        {
+            var disc = AccessTools.Method(typeof(InnerNetClient), nameof(InnerNetClient.DisconnectInternal), new[] { typeof(DisconnectReasons), typeof(string) })
+                       ?? AccessTools.Method(typeof(InnerNetClient), nameof(InnerNetClient.DisconnectInternal));
+            if (disc != null)
+            {
+                harmony.Patch(disc, prefix: new HarmonyMethod(typeof(ReconnectPrompt), nameof(DisconnectInternalPrefix)));
+            }
+        }
+        catch (System.Exception e)
+        {
+            NebulaResumeEntry.Log("掉线提示: 挂载 InnerNetClient.DisconnectInternal 失败: " + e.Message);
         }
 
         foreach (var name in new[] { "DoShow", "SetText", "ShowCustom" })
@@ -508,6 +816,19 @@ internal static class ReconnectPrompt
             {
                 NebulaResumeEntry.Log("掉线提示: 挂载 DisconnectPopup." + name + " 失败: " + e.Message);
             }
+        }
+
+        try
+        {
+            var close = AccessTools.Method(typeof(DisconnectPopup), nameof(DisconnectPopup.Close));
+            if (close != null)
+            {
+                harmony.Patch(close, postfix: new HarmonyMethod(typeof(ReconnectPrompt), nameof(PopupClosePostfix)));
+            }
+        }
+        catch (System.Exception e)
+        {
+            NebulaResumeEntry.Log("掉线提示: 挂载 DisconnectPopup.Close 失败: " + e.Message);
         }
     }
 }
